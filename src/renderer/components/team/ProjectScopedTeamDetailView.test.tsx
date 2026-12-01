@@ -14,8 +14,8 @@ const { state, getView, launchTeam, launchTeamIpc, openTeamTab, selectTeam } = v
     ],
     selectedRepositoryId: null,
     selectedWorktreeId: null,
-    selectedProjectId: 'project-a',
-    activeProjectId: 'project-a',
+    selectedProjectId: 'project-a' as string | null,
+    activeProjectId: 'project-a' as string | null,
     selectedTeamName: null as string | null,
     teamByName: {
       builders: { displayName: 'Builders' } as Pick<
@@ -755,16 +755,74 @@ describe('ProjectScopedTeamDetailView project switching', () => {
     expect(host.textContent).not.toContain('detail.tooltips.editTeam');
   });
 
+  it.each(['saved project path', 'verified project history'])(
+    'follows the %s from needs_project without launching',
+    async (evidence) => {
+      state.selectedProjectId = null;
+      state.activeProjectId = null;
+      if (evidence === 'saved project path') {
+        state.teamByName.builders.projectPath = '/TEST/b';
+      } else {
+        state.teamByName.builders.projectHistoryContexts = [
+          { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+        ];
+      }
+      getView.mockImplementation(async (_team: string, path: string | null) =>
+        path === '/TEST/b' ? native('ptc-b', path) : { mode: 'per_project', state: 'needs_project' }
+      );
+      openTeamTab.mockImplementation((_team: string, path: string) => {
+        const project = state.projects.find((entry) => entry.path === path);
+        if (project) state.selectedProjectId = project.id;
+      });
+      const render = async () => {
+        await act(async () =>
+          root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+        );
+        await settle();
+      };
+
+      await render();
+      expect(getView).toHaveBeenCalledWith('builders', null);
+      expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/TEST/b');
+
+      await render();
+      expect(host.querySelector('[data-team]')?.getAttribute('data-team')).toBe('ptc-b');
+      expect(openTeamTab).toHaveBeenCalledTimes(1);
+      expect(launchTeam).not.toHaveBeenCalled();
+      expect(launchTeamIpc).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not follow a launched project from needs_project when a reserved project can recover', async () => {
+    state.selectedProjectId = null;
+    state.activeProjectId = null;
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+    ];
+    getView.mockResolvedValue({
+      mode: 'per_project',
+      state: 'needs_project',
+      recoveryProjectPath: '/TEST/a',
+    });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(host.textContent).toContain('projectContextView.selectProject');
+    expect(openTeamTab).not.toHaveBeenCalled();
+  });
+
   it('asks to open a project when none is selected, without a Launch button', async () => {
     getView.mockResolvedValue({ mode: 'per_project', state: 'needs_project' });
-    (state as { selectedProjectId: string | null }).selectedProjectId = null;
-    (state as { activeProjectId: string | null }).activeProjectId = null;
+    state.selectedProjectId = null;
+    state.activeProjectId = null;
     await act(async () =>
       root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
     );
     await settle();
     expect(host.textContent).toContain('projectContextView.selectProject');
     expect(host.textContent).not.toContain('projectContextView.emptyTitle');
+    expect(openTeamTab).not.toHaveBeenCalled();
     // No Launch (there is no project), but the team itself stays editable.
     expect(Array.from(host.querySelectorAll('button')).map((b) => b.textContent)).toEqual([
       'detail.tooltips.editTeam',

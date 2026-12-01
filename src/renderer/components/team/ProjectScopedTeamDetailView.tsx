@@ -104,7 +104,7 @@ export const ProjectScopedTeamDetailView = ({
     ]
   );
   const key = `${teamName}\u0000${selectedProjectPath ?? ''}`;
-  // An empty response from an earlier visit must not navigate when focus returns.
+  // A response from an earlier visit must not trigger project follow when focus returns.
   const followSelection = useMemo(
     () => (isActive && isPaneFocused ? { key } : null),
     [isActive, isPaneFocused, key]
@@ -117,7 +117,7 @@ export const ProjectScopedTeamDetailView = ({
   const activeKeyRef = useRef(key);
   activeKeyRef.current = key;
   const launchRef = useRef<{ key: string; runId: string | null } | null>(null);
-  const followedEmptyProjects = useRef(new Set<string>());
+  const followedProjects = useRef(new Set<string>());
   const launching = launchingKey === key;
 
   const latestViewRequest = useRef(0);
@@ -225,18 +225,21 @@ export const ProjectScopedTeamDetailView = ({
     );
   }, [isActive, isPaneFocused, redirectTeam, redirectProject, redirectProjectListed, teamName]);
 
-  const canFollowEmpty = state === 'empty' && result?.followSelection === followSelection;
+  const canFollowProject =
+    result?.followSelection === followSelection &&
+    (context?.state === 'empty' ||
+      (context?.state === 'needs_project' && context.recoveryProjectPath === undefined));
   useEffect(() => {
     // The sidebar project is global, so only the focused team tab can follow it.
     if (!followSelection) {
-      followedEmptyProjects.current.clear();
+      followedProjects.current.clear();
       return;
     }
-    if (!canFollowEmpty) return;
+    if (!canFollowProject) return;
 
     const selectedPathKey = normalizePath(selectedProjectPath ?? '');
     const followKey = `${teamName}\u0000${selectedPathKey}`;
-    if (followedEmptyProjects.current.has(followKey)) return;
+    if (followedProjects.current.has(followKey)) return;
 
     const savedPath = teamProjectPath?.trim();
     const verifiedPaths =
@@ -262,13 +265,13 @@ export const ProjectScopedTeamDetailView = ({
       if (!isListed) continue;
       if (targetPathKey === selectedPathKey) return;
       // Record the origin before updating the store to prevent repeated navigation this visit.
-      followedEmptyProjects.current.add(followKey);
+      followedProjects.current.add(followKey);
       useStore.getState().openTeamTab(teamName, candidate);
       return;
     }
   }, [
     followSelection,
-    canFollowEmpty,
+    canFollowProject,
     teamName,
     selectedProjectPath,
     teamProjectPath,
