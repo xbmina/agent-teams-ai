@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useAppTranslation } from '@features/localization/renderer';
+import { buildSyntheticRepositoryGroup } from '@features/recent-projects/renderer';
 import { api } from '@renderer/api';
 import { Button } from '@renderer/components/ui/button';
 import { useStore } from '@renderer/store';
@@ -10,7 +11,13 @@ import {
   registerFocusedProjectTeam,
   registerVisiblePhysicalTeam,
 } from '@renderer/store/team/teamViewVisibility';
+import {
+  captureContextScopedRequestEpoch,
+  isContextScopedRequestEpochCurrent,
+} from '@renderer/store/utils/contextScopedRequestEpoch';
+import { isOrdinaryTeamTab } from '@renderer/types/tabs';
 import { normalizePath } from '@renderer/utils/pathNormalize';
+import { isEphemeralProjectPath } from '@shared/utils/ephemeralProjectPath';
 import { useShallow } from 'zustand/react/shallow';
 
 import { TeamDefinitionEditDialog } from './definitionEdit/TeamDefinitionEditDialog';
@@ -244,31 +251,93 @@ export const ProjectScopedTeamDetailView = ({
     const savedPath = teamProjectPath?.trim();
     const verifiedPaths =
       projectHistoryContexts?.map(({ projectPath }) => projectPath.trim()) ?? [];
+    const verifiedPathKeys = new Set(verifiedPaths.filter(Boolean).map(normalizePath));
     const savedPathKey = savedPath ? normalizePath(savedPath) : null;
     // Projection can keep a draft cwd after a different project's first launch.
     // If verified native histories exist, they must corroborate the preferred path.
     const candidates =
       savedPath &&
-      (verifiedPaths.length === 0 ||
-        verifiedPaths.some((path) => normalizePath(path) === savedPathKey))
+      (verifiedPaths.length === 0 || (savedPathKey && verifiedPathKeys.has(savedPathKey)))
         ? [savedPath]
         : verifiedPaths;
+    // Match the store's project identity rules, including case-sensitive POSIX paths.
+    const isListed = (targetPathKey: string, lists = { projects, repositoryGroups }): boolean =>
+      lists.projects.some(({ path }) => normalizePath(path) === targetPathKey) ||
+      lists.repositoryGroups.some(({ worktrees }) =>
+        worktrees.some(({ path }) => normalizePath(path) === targetPathKey)
+      );
     for (const candidate of candidates) {
       if (!candidate) continue;
-      // Match the store's project identity rules, including case-sensitive POSIX paths.
       const targetPathKey = normalizePath(candidate);
-      const isListed =
-        projects.some(({ path }) => normalizePath(path) === targetPathKey) ||
-        repositoryGroups.some(({ worktrees }) =>
-          worktrees.some(({ path }) => normalizePath(path) === targetPathKey)
-        );
-      if (!isListed) continue;
+      if (!isListed(targetPathKey)) continue;
       if (targetPathKey === selectedPathKey) return;
       // Record the origin before updating the store to prevent repeated navigation this visit.
       followedProjects.current.add(followKey);
       useStore.getState().openTeamTab(teamName, candidate);
       return;
     }
+
+    const verifiedCandidates = candidates.filter(
+      (path) => verifiedPathKeys.has(normalizePath(path)) && !isEphemeralProjectPath(path)
+    );
+    if (verifiedCandidates.length === 0) return;
+
+    // openTeamTab cannot select an unknown path. Use the Dashboard feed to confirm an
+    // exact path with verified history, then make it selectable without persisting it.
+    const originTab = useStore.getState().getActiveTab();
+    if (!originTab || !isOrdinaryTeamTab(originTab) || originTab.teamName !== teamName) return;
+    const epoch = captureContextScopedRequestEpoch();
+    let cancelled = false;
+    void api.getDashboardRecentProjects().then(
+      ({ projects: recentProjects }) => {
+        if (cancelled || !isContextScopedRequestEpochCurrent(epoch)) return;
+        const current = useStore.getState();
+        if (
+          current.getActiveTab()?.id !== originTab.id ||
+          normalizePath(resolveTeamProjectSelection(current).projectPath ?? '') !==
+            selectedPathKey ||
+          followedProjects.current.has(followKey)
+        )
+          return;
+
+        const recentPathKeys = new Set(
+          recentProjects
+            .filter(({ filesystemState }) => filesystemState !== 'deleted')
+            .flatMap(({ primaryPath, associatedPaths }) => [primaryPath, ...associatedPaths])
+            .map(normalizePath)
+        );
+        for (const candidate of verifiedCandidates) {
+          const candidateKey = normalizePath(candidate);
+          if (!recentPathKeys.has(candidateKey)) continue;
+          if (candidateKey === selectedPathKey) return;
+          if (isListed(candidateKey, current)) {
+            followedProjects.current.add(followKey);
+            current.openTeamTab(teamName, candidate);
+            return;
+          }
+          const group = buildSyntheticRepositoryGroup(candidate);
+          if (
+            current.projects.some(({ id }) => id === group.id) ||
+            current.repositoryGroups.some(
+              ({ id, worktrees }) =>
+                id === group.id || worktrees.some((item) => item.id === group.id)
+            )
+          )
+            continue;
+
+          followedProjects.current.add(followKey);
+          useStore.setState((state) => ({ repositoryGroups: [group, ...state.repositoryGroups] }));
+          useStore.getState().openTeamTab(teamName, candidate);
+          return;
+        }
+      },
+      () => {
+        // Leave the current team view unchanged if recent projects are unavailable.
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
   }, [
     followSelection,
     canFollowProject,

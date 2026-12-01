@@ -3,54 +3,61 @@ import { createRoot } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { RepositoryGroup } from '@renderer/types/data';
 import type { TeamSummary } from '@shared/types';
 
-const { state, getView, launchTeam, launchTeamIpc, openTeamTab, selectTeam } = vi.hoisted(() => {
-  const state = {
-    repositoryGroups: [],
-    projects: [
-      { id: 'project-a', path: '/TEST/a', name: 'A' },
-      { id: 'project-b', path: '/TEST/b', name: 'B' },
-    ],
-    selectedRepositoryId: null,
-    selectedWorktreeId: null,
-    selectedProjectId: 'project-a' as string | null,
-    activeProjectId: 'project-a' as string | null,
-    selectedTeamName: null as string | null,
-    teamByName: {
-      builders: { displayName: 'Builders' } as Pick<
-        TeamSummary,
-        'displayName' | 'pendingCreate' | 'projectPath' | 'projectHistoryContexts'
-      >,
-    },
-    provisioningRuns: {} as Record<string, { runId: string; teamName: string; state: string }>,
-    currentProvisioningRunIdByTeam: {} as Record<string, string>,
-    provisioningErrorByTeam: {} as Record<string, string | null>,
-  };
-  return {
-    state,
-    getView: vi.fn(),
-    launchTeam: vi.fn(),
-    launchTeamIpc: vi.fn(),
-    openTeamTab: vi.fn(),
-    selectTeam: vi.fn(async (_teamName: string) => undefined),
-  };
-});
+const { state, getView, getRecentProjects, launchTeam, launchTeamIpc, openTeamTab, selectTeam } =
+  vi.hoisted(() => {
+    const state = {
+      repositoryGroups: [] as RepositoryGroup[],
+      projects: [
+        { id: 'project-a', path: '/TEST/a', name: 'A' },
+        { id: 'project-b', path: '/TEST/b', name: 'B' },
+      ],
+      selectedRepositoryId: null as string | null,
+      selectedWorktreeId: null as string | null,
+      selectedProjectId: 'project-a' as string | null,
+      activeProjectId: 'project-a' as string | null,
+      selectedTeamName: null as string | null,
+      teamByName: {
+        builders: { displayName: 'Builders' } as Pick<
+          TeamSummary,
+          'displayName' | 'pendingCreate' | 'projectPath' | 'projectHistoryContexts'
+        >,
+      },
+      provisioningRuns: {} as Record<string, { runId: string; teamName: string; state: string }>,
+      currentProvisioningRunIdByTeam: {} as Record<string, string>,
+      provisioningErrorByTeam: {} as Record<string, string | null>,
+    };
+    return {
+      state,
+      getView: vi.fn(),
+      getRecentProjects: vi.fn(),
+      launchTeam: vi.fn(),
+      launchTeamIpc: vi.fn(),
+      openTeamTab: vi.fn(),
+      selectTeam: vi.fn(async (_teamName: string) => undefined),
+    };
+  });
 
 vi.mock('@renderer/store', () => ({
   useStore: Object.assign((selector: (store: typeof state) => unknown) => selector(state), {
     getState: () => ({
       ...state,
+      getActiveTab: () => ({ id: 'builders-tab', type: 'team', teamName: 'builders' }),
       activeTabId: 'alias-tab',
       getAllPaneTabs: () => [{ id: 'alias-tab', type: 'team', teamName: 'ptc-a' }],
       openTeamTab,
       selectTeam,
       launchTeam,
     }),
+    setState: (update: (store: typeof state) => Partial<typeof state>) =>
+      Object.assign(state, update(state)),
   }),
 }));
 vi.mock('@renderer/api', () => ({
   api: {
+    getDashboardRecentProjects: getRecentProjects,
     teams: {
       getProjectContextView: getView,
       launchTeam: launchTeamIpc,
@@ -156,11 +163,15 @@ describe('ProjectScopedTeamDetailView project switching', () => {
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     getView.mockReset();
+    getRecentProjects.mockReset().mockResolvedValue({ projects: [], degraded: false });
     launchTeam.mockReset();
     launchTeamIpc.mockReset();
     openTeamTab.mockReset();
     selectTeam.mockReset();
     state.selectedTeamName = null;
+    state.selectedRepositoryId = null;
+    state.selectedWorktreeId = null;
+    state.repositoryGroups = [];
     state.selectedProjectId = 'project-a';
     state.activeProjectId = 'project-a';
     state.projects = defaultProjects;
@@ -792,6 +803,111 @@ describe('ProjectScopedTeamDetailView project switching', () => {
       expect(launchTeamIpc).not.toHaveBeenCalled();
     }
   );
+
+  it('follows a recent path with verified history when both sidebar lists are empty', async () => {
+    state.projects = [];
+    state.selectedProjectId = null;
+    state.activeProjectId = null;
+    const path = 'C:\\Users\\User\\Projects\\Research';
+    state.teamByName.builders.projectPath = path;
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-research', projectPath: 'c:/users/user/projects/research' },
+    ];
+    getRecentProjects.mockResolvedValue({
+      projects: [{ primaryPath: 'c:/users/user/projects/Research', associatedPaths: [] }],
+      degraded: false,
+    });
+    getView.mockImplementation(async (_team: string, selected: string | null) =>
+      selected === path
+        ? native('ptc-research', path)
+        : { mode: 'per_project', state: 'needs_project' }
+    );
+    // Mirror openTeamTab: it can select a worktree only once its path is in the store.
+    openTeamTab.mockImplementation((_team: string, selected: string) => {
+      const group = state.repositoryGroups.find((entry) => entry.worktrees[0]?.path === selected);
+      if (group) {
+        state.selectedRepositoryId = group.id;
+        state.selectedWorktreeId = group.worktrees[0].id;
+        state.selectedProjectId = group.worktrees[0].id;
+      }
+    });
+    const render = () =>
+      act(async () =>
+        root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+      );
+
+    await render();
+    await settle();
+    expect(getView).toHaveBeenCalledWith('builders', null);
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', path);
+    await render();
+    await settle();
+    expect(getView).toHaveBeenLastCalledWith('builders', path);
+    expect(host.querySelector('[data-team]')?.getAttribute('data-team')).toBe('ptc-research');
+    expect(openTeamTab).toHaveBeenCalledTimes(1);
+    expect(launchTeam).not.toHaveBeenCalled();
+    expect(launchTeamIpc).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an unrelated recent project', '/TEST/other', undefined, true],
+    ['a deleted recent project', '/TEST/b', 'deleted', true],
+    ['a saved path without verified history', '/TEST/b', undefined, false],
+  ])('does not add %s to the sidebar', async (_label, recentPath, filesystemState, verified) => {
+    state.projects = [];
+    state.selectedProjectId = null;
+    state.activeProjectId = null;
+    state.teamByName.builders.projectPath = '/TEST/b';
+    if (verified) {
+      state.teamByName.builders.projectHistoryContexts = [
+        { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+      ];
+    }
+    getRecentProjects.mockResolvedValue({
+      projects: [{ primaryPath: recentPath, associatedPaths: [], filesystemState }],
+      degraded: false,
+    });
+    getView.mockResolvedValue({ mode: 'per_project', state: 'needs_project' });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(getRecentProjects).toHaveBeenCalledTimes(verified ? 1 : 0);
+    expect(openTeamTab).not.toHaveBeenCalled();
+    expect(state.repositoryGroups).toEqual([]);
+    expect(host.textContent).toContain('projectContextView.selectProject');
+  });
+
+  it('ignores a recent projects response after the team loses focus', async () => {
+    state.projects = [];
+    state.selectedProjectId = null;
+    state.activeProjectId = null;
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+    ];
+    const recent = { projects: [{ primaryPath: '/TEST/b', associatedPaths: [] }], degraded: false };
+    let resolveRecent!: (value: typeof recent) => void;
+    getRecentProjects.mockReturnValue(
+      new Promise<typeof recent>((resolve) => {
+        resolveRecent = resolve;
+      })
+    );
+    getView.mockResolvedValue({ mode: 'per_project', state: 'needs_project' });
+    const render = (isPaneFocused: boolean) =>
+      act(async () =>
+        root.render(
+          React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders', isPaneFocused })
+        )
+      );
+    await render(true);
+    await settle();
+    expect(getRecentProjects).toHaveBeenCalledOnce();
+    await render(false);
+    resolveRecent(recent);
+    await settle();
+    expect(openTeamTab).not.toHaveBeenCalled();
+    expect(state.repositoryGroups).toEqual([]);
+  });
 
   it('does not follow a launched project from needs_project when a reserved project can recover', async () => {
     state.selectedProjectId = null;
