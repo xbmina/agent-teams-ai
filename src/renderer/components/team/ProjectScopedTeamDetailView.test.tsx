@@ -3,6 +3,8 @@ import { createRoot } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { TeamSummary } from '@shared/types';
+
 const { state, getView, launchTeam, launchTeamIpc, openTeamTab, selectTeam } = vi.hoisted(() => {
   const state = {
     repositoryGroups: [],
@@ -16,7 +18,10 @@ const { state, getView, launchTeam, launchTeamIpc, openTeamTab, selectTeam } = v
     activeProjectId: 'project-a',
     selectedTeamName: null as string | null,
     teamByName: {
-      builders: { displayName: 'Builders' },
+      builders: { displayName: 'Builders' } as Pick<
+        TeamSummary,
+        'displayName' | 'pendingCreate' | 'projectPath' | 'projectHistoryContexts'
+      >,
     },
     provisioningRuns: {} as Record<string, { runId: string; teamName: string; state: string }>,
     currentProvisioningRunIdByTeam: {} as Record<string, string>,
@@ -144,6 +149,7 @@ async function settle() {
 }
 
 describe('ProjectScopedTeamDetailView project switching', () => {
+  const defaultProjects = state.projects;
   let host: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
 
@@ -157,6 +163,8 @@ describe('ProjectScopedTeamDetailView project switching', () => {
     state.selectedTeamName = null;
     state.selectedProjectId = 'project-a';
     state.activeProjectId = 'project-a';
+    state.projects = defaultProjects;
+    state.teamByName.builders = { displayName: 'Builders' };
     state.provisioningRuns = {};
     state.currentProvisioningRunIdByTeam = {};
     state.provisioningErrorByTeam = {};
@@ -230,6 +238,180 @@ describe('ProjectScopedTeamDetailView project switching', () => {
     expect(host.querySelector('[data-team]')?.getAttribute('data-team')).toBe('ptc-a');
     expect(getView).toHaveBeenCalledWith('builders', '/TEST/a');
     expect(getView).toHaveBeenCalledWith('builders', '/TEST/b');
+  });
+
+  it('follows the team summary project from an empty active tab without launching', async () => {
+    state.teamByName.builders.projectPath = '/TEST/b';
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-a', projectPath: '/TEST/a' },
+      { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+    ];
+    getView.mockImplementation(async (_team: string, path: string) =>
+      path === '/TEST/b' ? native('ptc-b', path) : { mode: 'per_project', state: 'empty' }
+    );
+    openTeamTab.mockImplementation((_team: string, path: string) => {
+      const project = state.projects.find((entry) => entry.path === path);
+      if (project) state.selectedProjectId = project.id;
+    });
+    const render = () =>
+      act(async () =>
+        root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+      );
+
+    await render();
+    await settle();
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/TEST/b');
+
+    await render();
+    await settle();
+    expect(host.querySelector('[data-team]')?.getAttribute('data-team')).toBe('ptc-b');
+    expect(launchTeam).not.toHaveBeenCalled();
+    expect(launchTeamIpc).not.toHaveBeenCalled();
+  });
+
+  it('follows a selectable verified history when the summary has no project path', async () => {
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-removed', projectPath: '/removed/worktree' },
+      { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+    ];
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/TEST/b');
+  });
+
+  it.each([
+    { isActive: false, isPaneFocused: true },
+    { isActive: true, isPaneFocused: false },
+  ])('waits for an active tab in the focused pane (%o)', async (props) => {
+    state.teamByName.builders.projectPath = '/TEST/b';
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(
+        React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders', ...props })
+      )
+    );
+    await settle();
+    expect(openTeamTab).not.toHaveBeenCalled();
+
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/TEST/b');
+  });
+
+  it('does not follow a path that normalizes to the currently selected project', async () => {
+    state.projects = [{ id: 'project-a', path: 'C:/TEST/a', name: 'A' }];
+    state.teamByName.builders.projectPath = 'c:\\test\\a\\';
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('projectContextView.empty');
+  });
+
+  it('does not follow the saved draft project of a team that has never launched', async () => {
+    state.teamByName.builders.projectPath = '/TEST/b';
+    state.teamByName.builders.pendingCreate = true;
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).not.toHaveBeenCalled();
+    expect(host.textContent).toContain('projectContextView.emptyTitle');
+  });
+
+  it('ignores a former draft path when only another project has verified history', async () => {
+    state.projects = [...defaultProjects, { id: 'project-c', path: '/TEST/c', name: 'C' }];
+    state.teamByName.builders.projectPath = '/TEST/c';
+    state.teamByName.builders.pendingCreate = false;
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-b', projectPath: '/TEST/b' },
+    ];
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/TEST/b');
+  });
+
+  it('follows the exact POSIX history when another project differs only by case', async () => {
+    state.projects = [
+      ...defaultProjects,
+      { id: 'lower', path: '/repo/build', name: 'lower' },
+      { id: 'upper', path: '/repo/Build', name: 'upper' },
+    ];
+    state.selectedProjectId = 'lower';
+    state.teamByName.builders.projectHistoryContexts = [
+      { executionTeamName: 'ptc-upper', projectPath: '/repo/Build' },
+    ];
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/repo/Build');
+  });
+
+  it.each([
+    { isActive: false, isPaneFocused: true },
+    { isActive: true, isPaneFocused: false },
+  ])('refreshes a previously empty project before following on focus (%o)', async (props) => {
+    state.teamByName.builders.projectPath = '/TEST/b';
+    getView.mockResolvedValue({ mode: 'per_project', state: 'empty' });
+    await act(async () =>
+      root.render(
+        React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders', ...props })
+      )
+    );
+    await settle();
+    expect(openTeamTab).not.toHaveBeenCalled();
+
+    getView.mockClear();
+    getView.mockResolvedValue(native('ptc-a', '/TEST/a'));
+    await act(async () =>
+      root.render(React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders' }))
+    );
+    await settle();
+    expect(openTeamTab).not.toHaveBeenCalled();
+    expect(getView).toHaveBeenCalledWith('builders', '/TEST/a');
+    expect(host.querySelector('[data-team]')?.getAttribute('data-team')).toBe('ptc-a');
+  });
+
+  it('does not repeat a follow from the same project until the tab is reactivated', async () => {
+    state.teamByName.builders.projectPath = '/TEST/b';
+    getView.mockImplementation(async (_team: string, path: string) =>
+      path === '/TEST/b' ? native('ptc-b', path) : { mode: 'per_project', state: 'empty' }
+    );
+    const render = async (isActive = true) => {
+      await act(async () =>
+        root.render(
+          React.createElement(ProjectScopedTeamDetailView, { teamName: 'builders', isActive })
+        )
+      );
+      await settle();
+    };
+
+    await render();
+    expect(openTeamTab).toHaveBeenCalledExactlyOnceWith('builders', '/TEST/b');
+
+    state.selectedProjectId = 'project-b';
+    await render();
+    state.selectedProjectId = 'project-a';
+    await render();
+    expect(openTeamTab).toHaveBeenCalledTimes(1);
+
+    await render(false);
+    await render();
+    expect(openTeamTab).toHaveBeenCalledTimes(2);
+    expect(openTeamTab).toHaveBeenLastCalledWith('builders', '/TEST/b');
   });
 
   it('restores physical selection on repeated logical tab activation and preserves section navigation', async () => {
@@ -628,6 +810,7 @@ describe('ProjectScopedTeamDetailView project switching', () => {
     expect(host.querySelector('[data-team]')).toBeNull();
     // An empty project reads like any not-yet-launched team: a Launch action and
     // Edit team, no destructive action and no history-mode control.
+    expect(openTeamTab).not.toHaveBeenCalled();
     expect(host.textContent).toContain('projectContextView.emptyTitle');
     expect(host.textContent).toContain('projectContextView.empty');
     expect(Array.from(host.querySelectorAll('button')).map((b) => b.textContent)).toEqual([

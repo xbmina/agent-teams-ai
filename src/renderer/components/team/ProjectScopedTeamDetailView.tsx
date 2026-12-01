@@ -10,6 +10,7 @@ import {
   registerFocusedProjectTeam,
   registerVisiblePhysicalTeam,
 } from '@renderer/store/team/teamViewVisibility';
+import { normalizePath } from '@renderer/utils/pathNormalize';
 import { useShallow } from 'zustand/react/shallow';
 
 import { TeamDefinitionEditDialog } from './definitionEdit/TeamDefinitionEditDialog';
@@ -33,6 +34,7 @@ interface ViewResult {
   key: string;
   context?: TeamProjectContextView;
   error?: string;
+  followSelection?: { key: string } | null;
 }
 
 const POLL_INTERVAL_MS = 2_500;
@@ -59,6 +61,8 @@ export const ProjectScopedTeamDetailView = ({
     selectedProjectId,
     activeProjectId,
     logicalDisplayName,
+    teamProjectPath,
+    projectHistoryContexts,
   } = useStore(
     useShallow((state) => ({
       repositoryGroups: state.repositoryGroups,
@@ -68,6 +72,11 @@ export const ProjectScopedTeamDetailView = ({
       selectedProjectId: state.selectedProjectId,
       activeProjectId: state.activeProjectId,
       logicalDisplayName: state.teamByName[teamName]?.displayName ?? teamName,
+      // A metadata-only draft can have a preferred cwd without ever launching.
+      teamProjectPath: state.teamByName[teamName]?.pendingCreate
+        ? undefined
+        : state.teamByName[teamName]?.projectPath,
+      projectHistoryContexts: state.teamByName[teamName]?.projectHistoryContexts,
     }))
   );
   // A launch can start in Create Team or Team List, before this view owns a launchRef.
@@ -95,6 +104,11 @@ export const ProjectScopedTeamDetailView = ({
     ]
   );
   const key = `${teamName}\u0000${selectedProjectPath ?? ''}`;
+  // An empty response from an earlier visit must not navigate when focus returns.
+  const followSelection = useMemo(
+    () => (isActive && isPaneFocused ? { key } : null),
+    [isActive, isPaneFocused, key]
+  );
   const [result, setResult] = useState<ViewResult | null>(null);
   const [launchDialogOpen, setLaunchDialogOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -103,6 +117,7 @@ export const ProjectScopedTeamDetailView = ({
   const activeKeyRef = useRef(key);
   activeKeyRef.current = key;
   const launchRef = useRef<{ key: string; runId: string | null } | null>(null);
+  const followedEmptyProjects = useRef(new Set<string>());
   const launching = launchingKey === key;
 
   const latestViewRequest = useRef(0);
@@ -116,7 +131,7 @@ export const ProjectScopedTeamDetailView = ({
           activeKeyRef.current === key &&
           requestId === latestViewRequest.current
         ) {
-          setResult({ key, context });
+          setResult({ key, context, followSelection });
           if (
             context.state === 'ready' ||
             (context.state === 'pending' && context.reason !== 'launching')
@@ -134,7 +149,7 @@ export const ProjectScopedTeamDetailView = ({
         }
       }
     },
-    [key, selectedProjectPath, teamName]
+    [key, selectedProjectPath, teamName, followSelection]
   );
 
   useEffect(
@@ -209,6 +224,58 @@ export const ProjectScopedTeamDetailView = ({
       redirectProject
     );
   }, [isActive, isPaneFocused, redirectTeam, redirectProject, redirectProjectListed, teamName]);
+
+  const canFollowEmpty = state === 'empty' && result?.followSelection === followSelection;
+  useEffect(() => {
+    // The sidebar project is global, so only the focused team tab can follow it.
+    if (!followSelection) {
+      followedEmptyProjects.current.clear();
+      return;
+    }
+    if (!canFollowEmpty) return;
+
+    const selectedPathKey = normalizePath(selectedProjectPath ?? '');
+    const followKey = `${teamName}\u0000${selectedPathKey}`;
+    if (followedEmptyProjects.current.has(followKey)) return;
+
+    const savedPath = teamProjectPath?.trim();
+    const verifiedPaths =
+      projectHistoryContexts?.map(({ projectPath }) => projectPath.trim()) ?? [];
+    const savedPathKey = savedPath ? normalizePath(savedPath) : null;
+    // Projection can keep a draft cwd after a different project's first launch.
+    // If verified native histories exist, they must corroborate the preferred path.
+    const candidates =
+      savedPath &&
+      (verifiedPaths.length === 0 ||
+        verifiedPaths.some((path) => normalizePath(path) === savedPathKey))
+        ? [savedPath]
+        : verifiedPaths;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      // Match the store's project identity rules, including case-sensitive POSIX paths.
+      const targetPathKey = normalizePath(candidate);
+      const isListed =
+        projects.some(({ path }) => normalizePath(path) === targetPathKey) ||
+        repositoryGroups.some(({ worktrees }) =>
+          worktrees.some(({ path }) => normalizePath(path) === targetPathKey)
+        );
+      if (!isListed) continue;
+      if (targetPathKey === selectedPathKey) return;
+      // Record the origin before updating the store to prevent repeated navigation this visit.
+      followedEmptyProjects.current.add(followKey);
+      useStore.getState().openTeamTab(teamName, candidate);
+      return;
+    }
+  }, [
+    followSelection,
+    canFollowEmpty,
+    teamName,
+    selectedProjectPath,
+    teamProjectPath,
+    projectHistoryContexts,
+    repositoryGroups,
+    projects,
+  ]);
 
   const visiblePhysicalTeam =
     !isActive || context?.mode !== 'per_project'
